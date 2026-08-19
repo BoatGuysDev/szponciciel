@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from db import get_engine
+from logging_config import get_logger
 from models import Run
 from nodes.researcher_node.scoring import compute_research_score
 from nodes.researcher_node.system_prompt import RESEARCHER_SYSTEM_PROMPT
@@ -15,7 +16,9 @@ from nodes.state import PersonaRunState
 from research_categories import NEWS_CATEGORY_IDS
 from services import ResearchAnalyticsService
 from utils.agent_utils import call_agent
-from utils.pipeline_log import tool_span
+from utils.pipeline_log import record_log_event, tool_span
+
+log = get_logger(__name__)
 
 SearchKind = Literal["exploit", "explore"]
 MIN_RESEARCH_ITERS = 5
@@ -140,7 +143,87 @@ def _score_candidates(candidates: list[dict], analytics: dict) -> list[dict]:
                 **score,
             }
         )
+        _log_candidate_score(candidate=candidate, assessment=assessment, category=category, score=score)
     return scored
+
+
+def _log_candidate_score(*, candidate: dict, assessment: _CandidateAssessment, category: str, score: dict) -> None:
+    record_log_event(
+        {
+            "event": "research.score",
+            "url": candidate.get("url"),
+            "title": candidate.get("title"),
+            "topic": assessment.topic,
+            "category": category,
+            "search_kind": candidate.get("search_kind"),
+            "query": candidate.get("query"),
+            "content_assessment": {
+                "catchiness_P": assessment.hook_strength,
+                "urgency_H": assessment.urgency,
+                "emotional_intensity_Ie": assessment.emotional_intensity,
+                "audience_breadth_So": assessment.audience_breadth,
+                "reason": assessment.reason,
+            },
+            "category_performance_Sk": score["category_performance_score"],
+            "similar_topic_Pt": score["similar_topic_performance_score"],
+            "content_fit_Dt": score["content_fit_score"],
+            "recency_R": score["recency_score"],
+            "exploration_bonus_Be": score["exploration_bonus"],
+            "final_Sa": score["final_research_score"],
+        }
+    )
+    log.info(
+        "research.score",
+        topic=assessment.topic,
+        category=category,
+        content_fit_Dt=score["content_fit_score"],
+        final_Sa=score["final_research_score"],
+    )
+
+
+def _log_analytics_summary(analytics: dict) -> None:
+    record_log_event(
+        {
+            "event": "research.analytics_summary",
+            "top_categories": analytics["top_categories"],
+            "top_topics": analytics["top_topics"],
+            "underexplored_categories": analytics["underexplored_categories"],
+            "recent_winners": analytics["recent_winners"],
+        }
+    )
+    log.info(
+        "research.analytics_summary",
+        categories=len(analytics["top_categories"]),
+        topics=len(analytics["top_topics"]),
+        underexplored=analytics["underexplored_categories"],
+    )
+
+
+def _log_winner(best: dict) -> None:
+    record_log_event(
+        {
+            "event": "research.winner",
+            "url": best["url"],
+            "title": best["title"],
+            "topic": best.get("topic"),
+            "category": best.get("category"),
+            "query": best.get("query"),
+            "final_Sa": best.get("final_research_score"),
+            "components": {
+                "category_performance_Sk": best.get("category_performance_score"),
+                "similar_topic_Pt": best.get("similar_topic_performance_score"),
+                "content_fit_Dt": best.get("content_fit_score"),
+                "recency_R": best.get("recency_score"),
+                "exploration_bonus_Be": best.get("exploration_bonus"),
+            },
+        }
+    )
+    log.info(
+        "research.winner",
+        topic=best.get("topic"),
+        category=best.get("category"),
+        final_Sa=best.get("final_research_score"),
+    )
 
 
 def _should_stop(*, best: dict, analytics: dict, iterations: int, exploit_count: int, explore_count: int) -> bool:
@@ -170,6 +253,7 @@ def researcher_node(state: PersonaRunState) -> ResearcherResult:
             return {"is_fatal_error": True, "error_message": f"Run {run_id} not found"}
 
     analytics = ResearchAnalyticsService().refresh_and_summarize()
+    _log_analytics_summary(analytics)
     candidates: list[dict] = []
     seen_urls: set[str] = set()
     previous_queries: list[str] = []
@@ -241,6 +325,8 @@ def researcher_node(state: PersonaRunState) -> ResearcherResult:
         return {"is_fatal_error": True, "error_message": "No articles found"}
     if not best:
         return {"is_fatal_error": True, "error_message": "No scored articles"}
+
+    _log_winner(best)
 
     with Session(get_engine()) as session:
         run = session.get(Run, run_id)

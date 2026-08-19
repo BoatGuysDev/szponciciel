@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from sqlalchemy import desc
 from sqlalchemy.engine import Engine
@@ -51,6 +51,10 @@ class _MetricRecord(TypedDict):
     views_per_hour: float
     shares_per_view: float
     saves_per_view: float
+    views_per_hour_norm: NotRequired[float]
+    engagement_rate_norm: NotRequired[float]
+    shares_per_view_norm: NotRequired[float]
+    saves_per_view_norm: NotRequired[float]
     score: float
 
 
@@ -85,6 +89,24 @@ class ResearchAnalyticsService:
         return self.summarize(days=summary_days, limit=limit)
 
     def summarize(self, *, days: int = 14, limit: int = 100) -> ResearchAnalyticsSummary:
+        records = [record for record in self._load_records(days=days, limit=limit) if record["category"]]
+        return {
+            "top_categories": _aggregate(records, key="category", limit=5),
+            "top_topics": _aggregate(records, key="topic", limit=10),
+            "underexplored_categories": _underexplored_categories(records),
+            "recent_winners": _recent_winners(records, limit=10),
+        }
+
+    def summarize_posts(self, *, days: int = 14, limit: int = 100) -> list[_MetricRecord]:
+        """Return per-post scored records (S_p plus its normalized components).
+
+        Useful for logging/inspecting the full metric breakdown behind the
+        aggregated category and topic scores.
+        """
+
+        return [record for record in self._load_records(days=days, limit=limit) if record["category"]]
+
+    def _load_records(self, *, days: int = 14, limit: int = 100) -> list[_MetricRecord]:
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
         with Session(self._engine) as session:
             metrics_rows = session.exec(
@@ -108,19 +130,12 @@ class ResearchAnalyticsService:
                 else {}
             )
 
-        records = _normalize_records(
+        return _normalize_records(
             [
                 _build_metric_record(row, runs.get(row.run_id), persona_runs.get(row.persona_run_id))
                 for row in metrics_rows
             ]
         )
-        records = [record for record in records if record["category"]]
-        return {
-            "top_categories": _aggregate(records, key="category", limit=5),
-            "top_topics": _aggregate(records, key="topic", limit=10),
-            "underexplored_categories": _underexplored_categories(records),
-            "recent_winners": _recent_winners(records, limit=10),
-        }
 
 
 def _build_metric_record(row: RunMetrics, run: Run | None, persona_run: PersonaRun | None) -> _MetricRecord:
@@ -153,13 +168,26 @@ def _normalize_records(records: list[_MetricRecord]) -> list[_MetricRecord]:
 
     normalized = []
     for record in records:
+        views_per_hour_norm = _normalize(record["views_per_hour"], max_views_per_hour)
+        engagement_rate_norm = _normalize(record["engagement_rate"] or 0.0, max_engagement_rate)
+        shares_per_view_norm = _normalize(record["shares_per_view"], max_shares_per_view)
+        saves_per_view_norm = _normalize(record["saves_per_view"], max_saves_per_view)
         score = (
-            0.50 * _normalize(record["views_per_hour"], max_views_per_hour)
-            + 0.25 * _normalize(record["engagement_rate"] or 0.0, max_engagement_rate)
-            + 0.15 * _normalize(record["shares_per_view"], max_shares_per_view)
-            + 0.10 * _normalize(record["saves_per_view"], max_saves_per_view)
+            0.50 * views_per_hour_norm
+            + 0.25 * engagement_rate_norm
+            + 0.15 * shares_per_view_norm
+            + 0.10 * saves_per_view_norm
         )
-        normalized.append({**record, "score": round(score, 4)})
+        normalized.append(
+            {
+                **record,
+                "views_per_hour_norm": views_per_hour_norm,
+                "engagement_rate_norm": engagement_rate_norm,
+                "shares_per_view_norm": shares_per_view_norm,
+                "saves_per_view_norm": saves_per_view_norm,
+                "score": round(score, 4),
+            }
+        )
     return normalized
 
 

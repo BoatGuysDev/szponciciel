@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     run_mode: Literal["development", "test", "production"] = "development"
     log_level: str = "INFO"
     log_file: Path = PROJECT_ROOT / "runs" / "logs" / "pipeline.jsonl"
+    metrics_log_file: Path = PROJECT_ROOT / "runs" / "logs" / "metrics.jsonl"
 
     media_root: Path = PROJECT_ROOT / "media"
     voices_root: Path = PROJECT_ROOT / "media/voices"
