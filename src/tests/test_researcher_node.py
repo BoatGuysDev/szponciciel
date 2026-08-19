@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -6,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import Engine
 from sqlmodel import Session
 
+from config import settings
 from logging_config import get_logger
 from models import Run
 from nodes.researcher_node import node as researcher_module
@@ -16,6 +18,7 @@ from nodes.state import PersonaRunState
 from tests.base_test_class import BaseTestClass
 from utils.agent_utils import LLM_RETRY
 from utils.graph_utils import build_error_handler
+from utils.pipeline_log import finish_run, node_span, start_run
 
 log = get_logger(__name__)
 _research_error_handler = build_error_handler(
@@ -367,3 +370,97 @@ class TestResearcherNode(BaseTestClass):
         assert fresh_score["recency_score"] > old_score["recency_score"]
         assert fresh_score["final_research_score"] > old_score["final_research_score"]
         assert fresh_score["exploration_bonus"] == 1.0
+
+    def test_score_candidates_logs_full_metric_breakdown(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings, "log_file", tmp_path / "pipeline.jsonl")
+        analytics = {
+            "top_categories": [
+                {"name": "ai", "videos": 3, "score": 0.9, "avg_views_per_hour": 500.0, "avg_engagement_rate": 0.12}
+            ],
+            "top_topics": [
+                {
+                    "name": "AI agents",
+                    "videos": 2,
+                    "score": 0.8,
+                    "avg_views_per_hour": 450.0,
+                    "avg_engagement_rate": 0.1,
+                }
+            ],
+            "underexplored_categories": ["world"],
+            "recent_winners": [],
+        }
+        candidates = [
+            {
+                "url": "https://x.com/article",
+                "title": "X",
+                "content": "...",
+                "category": "ai",
+                "query": "ai agents",
+                "search_kind": "exploit",
+            }
+        ]
+        assessment = researcher_module._CandidateAssessment(
+            index=0,
+            topic="AI agents replace office tasks",
+            category="ai",
+            hook_strength=0.8,
+            urgency=0.7,
+            emotional_intensity=0.6,
+            audience_breadth=0.9,
+            reason="strong hook",
+        )
+
+        start_run("run-score", prompt="x")
+        with node_span("run-score", "research"):
+            with patch.object(researcher_module, "_assess_candidates_with_llm", return_value=[assessment]):
+                scored = researcher_module._score_candidates(candidates, analytics)
+        finish_run("run-score", status="completed")
+
+        assert scored[0]["final_research_score"] == 0.6925
+
+        payload = json.loads((tmp_path / "pipeline.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        events = [event for node in payload["nodes"] for event in node.get("events", [])]
+        score_events = [event for event in events if event["event"] == "research.score"]
+        assert len(score_events) == 1
+
+        logged = score_events[0]
+        assert logged["final_Sa"] == 0.6925
+        assert logged["category_performance_Sk"] == 0.9
+        assert logged["similar_topic_Pt"] == 0.5
+        assert logged["content_fit_Dt"] == 0.75
+        assert logged["recency_R"] == 0.5
+        assert logged["exploration_bonus_Be"] == 0.0
+        assert logged["content_assessment"]["catchiness_P"] == 0.8
+        assert logged["content_assessment"]["urgency_H"] == 0.7
+        assert logged["content_assessment"]["emotional_intensity_Ie"] == 0.6
+        assert logged["content_assessment"]["audience_breadth_So"] == 0.9
+
+    def test_researcher_logs_analytics_summary_and_winner(self, graph, engine, tmp_path, monkeypatch):
+        monkeypatch.setattr(settings, "log_file", tmp_path / "pipeline.jsonl")
+        run_id = _seed_run(engine)
+        articles = [{"title": "High", "url": "https://example.com/high", "content": "..."}]
+
+        start_run(run_id, prompt="x")
+        with node_span(run_id, "research"):
+            with (
+                _mock_tavily(articles),
+                _mock_analytics(),
+                patch.object(researcher_module, "_plan_next_search", side_effect=_plans()),
+                patch.object(researcher_module, "_score_candidates", side_effect=_score_by_url),
+                patch.object(researcher_module, "_should_stop", return_value=True),
+            ):
+                result = researcher_node({"run_id": run_id})
+        finish_run(run_id, status="completed")
+
+        assert "is_fatal_error" not in result
+        assert result["source_article_url"] == "https://example.com/high"
+
+        payload = json.loads((tmp_path / "pipeline.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        events = [event for node in payload["nodes"] for event in node.get("events", [])]
+        event_names = {event["event"] for event in events}
+        assert "research.analytics_summary" in event_names
+        assert "research.winner" in event_names
+
+        winner = next(event for event in events if event["event"] == "research.winner")
+        assert winner["url"] == "https://example.com/high"
+        assert winner["topic"] == "AI agents"
